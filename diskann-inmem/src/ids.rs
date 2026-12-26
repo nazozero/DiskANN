@@ -17,8 +17,10 @@ use thiserror::Error;
 use crate::num::IdLimit;
 
 const SHARD_SIZE: u32 = 1024;
+const GROUP_SHARDS: usize = 64;
 
 type BackShard<I> = CachePadded<RwLock<Box<[Option<I>]>>>;
+type BackGroup<I> = Box<[std::sync::OnceLock<Box<BackShard<I>>>]>;
 
 /// Bidirectional mapping between an external id `I` and a dense internal `u32` id.
 #[derive(Debug)]
@@ -26,14 +28,9 @@ pub(crate) struct IdMap<I>
 where
     I: Hash + Eq,
 {
-    // The external ID space for `I` is not guaranteed to be contiguous - use `DashMap`.
     forward: DashMap<I, u32>,
-
-    // Since we know the internal IDs are contiguous from `[0..self.id_limit)`, we can
-    // use a lighter-weight `backward` ID map than a full `DashMap`.
-    backward: Vec<BackShard<I>>,
-
-    // The maximum internal ID accepted.
+    // Two-level lazy directory: only 16B per 65,536 IDs upfront; shards allocate on demand.
+    backward: Vec<std::sync::OnceLock<BackGroup<I>>>,
     id_limit: IdLimit,
 }
 
@@ -42,19 +39,56 @@ where
     I: Hash + Eq,
 {
     pub(crate) fn new(id_limit: IdLimit) -> Self {
-        let backward = std::iter::repeat_with(|| {
+        let num_shards = id_limit.value().div_ceil(SHARD_SIZE).into_usize();
+        let num_groups = num_shards.div_ceil(GROUP_SHARDS);
+        let backward = std::iter::repeat_with(std::sync::OnceLock::new)
+            .take(num_groups)
+            .collect();
+
+        Self {
+            // The creating thread may be pinned to a single reactor core.
+            forward: DashMap::with_shard_amount(32),
+            backward,
+            id_limit,
+        }
+    }
+
+    #[inline]
+    fn get_or_init_shard(&self, outer: usize) -> &BackShard<I> {
+        let g = outer / GROUP_SHARDS;
+        let idx = outer % GROUP_SHARDS;
+        let group = self.backward[g].get_or_init(|| {
+            std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(GROUP_SHARDS)
+                .collect()
+        });
+        group[idx].get_or_init(|| {
             let shard = std::iter::repeat_with(|| None)
                 .take(SHARD_SIZE.into_usize())
                 .collect();
-            CachePadded::new(RwLock::new(shard))
+            Box::new(CachePadded::new(RwLock::new(shard)))
         })
-        .take(id_limit.value().div_ceil(SHARD_SIZE).into_usize())
-        .collect();
+    }
 
-        Self {
-            forward: DashMap::new(),
-            backward,
-            id_limit,
+    #[inline]
+    fn get_shard_if_init(&self, outer: usize) -> Option<&BackShard<I>> {
+        let g = outer / GROUP_SHARDS;
+        let idx = outer % GROUP_SHARDS;
+        let group = self.backward.get(g)?.get()?;
+        group.get(idx)?.get().map(|b| b.as_ref())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.forward.len()
+    }
+
+    pub(crate) fn to_internal(&self, external: &I) -> Option<u32> {
+        self.forward.get(external).map(|r| *r)
+    }
+
+    pub(crate) fn for_each_live<F: FnMut(&I, u32)>(&self, mut f: F) {
+        for entry in self.forward.iter() {
+            f(entry.key(), *entry.value());
         }
     }
 
@@ -85,7 +119,7 @@ where
             entry::Entry::Vacant(vacant) => vacant,
         };
 
-        let mut shard = self.backward[outer].write();
+        let mut shard = self.get_or_init_shard(outer).write();
         if shard[inner].is_some() {
             // Forward entry drops as vacant — no insertion happened.
             return Err(InsertError::InternalExists);
@@ -105,7 +139,8 @@ where
         }
 
         let Shard { outer, inner } = self.shard(internal);
-        self.backward[outer].read()[inner].clone()
+        self.get_shard_if_init(outer)
+            .and_then(|s| s.read()[inner].clone())
     }
 
     /// Validate that a mapping exists for `external` and return an [`Entry`] if successful.
@@ -121,7 +156,7 @@ where
             entry::Entry::Occupied(forward) => {
                 let internal = *forward.get();
                 let Shard { outer, inner } = self.shard(internal);
-                let backward = self.backward[outer].write();
+                let backward = self.get_or_init_shard(outer).write();
                 assert!(
                     backward[inner].is_some(),
                     "id {} removed improperly",
@@ -139,10 +174,9 @@ where
 
     fn shard(&self, i: u32) -> Shard {
         let i = i.into_usize();
-        let num_shards = self.backward.len();
         Shard {
-            outer: i % num_shards,
-            inner: i / num_shards,
+            outer: i / SHARD_SIZE.into_usize(),
+            inner: i % SHARD_SIZE.into_usize(),
         }
     }
 

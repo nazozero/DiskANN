@@ -3,9 +3,30 @@
  * Licensed under the MIT license.
  */
 
-use std::{alloc::Layout, marker::PhantomData, ptr::NonNull};
+use std::{
+    alloc::Layout,
+    marker::PhantomData,
+    ptr::NonNull,
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+};
+
+use parking_lot::Mutex;
 
 use crate::num::{Align, Bytes};
+
+const MIN_SEG_LEN: usize = 256;
+// Segment zero precedes one segment for each power of two in the u32 ID space.
+const NUM_SEGS: usize = (u32::BITS - MIN_SEG_LEN.ilog2() + 1) as usize;
+
+#[inline(always)]
+fn seg_index(i: usize) -> (usize, usize) {
+    if i < MIN_SEG_LEN {
+        (0, i)
+    } else {
+        let b = i.ilog2();
+        ((b - MIN_SEG_LEN.ilog2() + 1) as usize, i - (1usize << b))
+    }
+}
 
 /// An unsynchronized row-store for raw data.
 ///
@@ -14,119 +35,143 @@ use crate::num::{Align, Bytes};
 /// [`RawSlice::as_slice`], [`RawSlice::as_mut_slice`], and other accesses from multiple
 /// threads without undefined behavior.
 ///
-/// `Buffer` is unconditionally `Send` and `Sync`: it holds only a pointer plus metadata,
-/// and the synchronization burden is shifted to users of [`RawSlice`].
+/// Segments are published atomically and never move. Users of [`RawSlice`] are
+/// responsible for synchronizing access to the contents of each row.
 #[derive(Debug)]
 pub(crate) struct Buffer {
-    ptr: NonNull<u8>,
+    segs: [AtomicPtr<u8>; NUM_SEGS],
+    alloc_lock: Mutex<()>,
+    allocated_bytes: AtomicUsize,
     stride: Bytes,
     entries: usize,
-    layout: Layout,
+    align: Align,
 }
 
 impl Buffer {
-    /// Construct a new [`Buffer`] capable of holding `entries` with each entry occupying
-    /// exactly `bytes_per_entry`. Subsequent entries are separated by exactly
-    /// `bytes_per_entry` bytes. The base point will be aligned to at least `align`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the number of bytes `bytes_per_entry * entries` rounded up to
-    /// the next multiple of `align` exceeds `isize::MAX`.
+    /// Construct a lazily segmented [`Buffer`] with stable per-segment addresses.
+    /// No large upfront allocation is performed; segments grow in place on demand.
     pub(crate) fn new(
         entries: usize,
         bytes_per_entry: Bytes,
         align: Align,
     ) -> Result<Self, BufferError> {
-        // If we overflow `usize::MAX`, we will definitely overflow `isize::MAX`.
+        u32::try_from(entries).map_err(|_| BufferError)?;
         let bytes = bytes_per_entry.checked_mul(entries).ok_or(BufferError)?;
-
-        // Since `align` is constrained to be a power of two, the only way this fails is
-        // if we overflow `isize::MAX`.
-        let layout = std::alloc::Layout::from_size_align(bytes.value(), align.value())
+        let _ = Layout::from_size_align(bytes.value(), align.value())
             .map_err(|_: std::alloc::LayoutError| BufferError)?;
-
-        let ptr = if layout.size() == 0 {
-            std::ptr::dangling_mut()
-        } else {
-            // SAFETY: `layout.size()` is non-zero.
-            unsafe { std::alloc::alloc_zeroed(layout) }
-        };
-
-        let ptr = match NonNull::new(ptr) {
-            Some(ptr) => ptr,
-            None => std::alloc::handle_alloc_error(layout),
-        };
-
         Ok(Self {
-            ptr,
+            segs: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            alloc_lock: Mutex::new(()),
+            allocated_bytes: AtomicUsize::new(0),
             stride: bytes_per_entry,
             entries,
-            layout,
+            align,
         })
     }
 
-    /// Return the number of entries in this [`Buffer`].
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.entries
     }
 
-    /// Return the number of bytes for each entry.
     #[inline]
     pub(crate) fn stride(&self) -> Bytes {
         self.stride
     }
 
-    /// Return the `i`th entry without bounds checking.
-    ///
-    /// The returned [`RawSlice`] is guaranteed to have a length of [`Self::stride`] and
-    /// begin at `self.as_ptr().add(self.stride().value() * i)`.
-    ///
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes.load(Ordering::Relaxed)
+    }
+
+    fn segment_layout(&self, seg: usize) -> Layout {
+        let first = if seg == 0 {
+            0
+        } else {
+            MIN_SEG_LEN << (seg - 1)
+        };
+        // Each noninitial segment starts at its nominal length. Clip the final
+        // segment to the requested capacity, including single-segment stores.
+        let rows = first
+            .max(MIN_SEG_LEN)
+            .min(self.entries.saturating_sub(first));
+        // SAFETY: new validated the entire buffer at this alignment, and this
+        // segment has at most self.entries rows of the same stride.
+        unsafe { Layout::from_size_align_unchecked(rows * self.stride.value(), self.align.value()) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_segment(&self, seg: usize) -> *mut u8 {
+        let _g = self.alloc_lock.lock();
+        let cur = self.segs[seg].load(Ordering::Relaxed);
+        if !cur.is_null() {
+            return cur;
+        }
+        let layout = self.segment_layout(seg);
+        let ptr = if layout.size() == 0 {
+            layout.dangling_ptr().as_ptr()
+        } else {
+            // SAFETY: This is a valid, nonempty segment layout.
+            let p = unsafe { std::alloc::alloc_zeroed(layout) };
+            if p.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            self.allocated_bytes
+                .fetch_add(layout.size(), Ordering::Relaxed);
+            p
+        };
+        self.segs[seg].store(ptr, Ordering::Release);
+        ptr
+    }
+
     /// # Safety
     ///
-    /// `i` must be less than [`len`](Self::len).
+    /// `i` must be strictly less than [`Self::len`].
     #[inline]
     pub(crate) unsafe fn get_unchecked(&self, i: usize) -> RawSlice<'_> {
         debug_assert!(i < self.entries);
-
-        // SAFETY: The caller asserts that `i` is in-bounds; the computed pointer stays
-        // within a single allocated object.
-        let ptr = unsafe { self.ptr.add(self.stride().value() * i) };
-
-        RawSlice {
-            ptr,
-            len: self.stride,
-            _lifetime: PhantomData,
+        let (seg, off) = seg_index(i);
+        let mut base = self.segs[seg].load(Ordering::Acquire);
+        if base.is_null() {
+            base = self.alloc_segment(seg);
+        }
+        // SAFETY: The published base is non-null and stable until drop. Since
+        // i is in bounds, the whole row fits even in a clipped final segment.
+        // For zero-sized rows the offset is zero and the pointer is aligned.
+        unsafe {
+            let ptr = NonNull::new_unchecked(base.add(self.stride.value() * off));
+            RawSlice::new(ptr, self.stride)
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn get(&self, i: usize) -> Option<RawSlice<'_>> {
         if i >= self.entries {
             None
         } else {
-            // SAFETY: We have validated that `i < self.entries`. This does two things:
-            //
-            // 1. Ensure that the multiplication will not overflow.
-            // 2. Ensures that the computed offset is within the original allocation.
+            // SAFETY: The branch above checked the row index.
             Some(unsafe { self.get_unchecked(i) })
         }
     }
 
     #[cfg(test)]
     fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr().cast_const()
+        self.get(0).map_or(std::ptr::dangling(), |row| row.as_ptr())
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // If the layout size is zero, there's nothing to do because we hold a dangling pointer.
-        if self.layout.size() != 0 {
-            // SAFETY: This is the same pointer and allocation that was previously returned
-            // from a successful `alloc_zeroed`.
-            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+        if self.stride.value() == 0 {
+            return;
+        }
+        for seg in 0..NUM_SEGS {
+            let p = *self.segs[seg].get_mut();
+            if !p.is_null() {
+                // SAFETY: Only allocated segments have non-null pointers for
+                // nonzero strides. Allocation and drop use the same layout.
+                unsafe { std::alloc::dealloc(p, self.segment_layout(seg)) };
+            }
         }
     }
 }
@@ -137,7 +182,7 @@ pub(crate) struct BufferError;
 
 impl std::fmt::Display for BufferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("requested allocation exceeds `isize::MAX`")
+        f.write_str("requested buffer exceeds the ID or allocation limit")
     }
 }
 
@@ -524,16 +569,44 @@ mod tests {
     }
 
     #[test]
+    fn segments_are_lazy_and_clipped_to_capacity() {
+        for (entries, expected) in [(1, 1), (256, 256), (257, 1), (512, 256), (513, 1)] {
+            let buffer = Buffer::new(entries, Bytes::new(3), Align::_64).unwrap();
+            assert_eq!(buffer.allocated_bytes(), 0);
+            let last = buffer.get(entries - 1).unwrap().as_ptr();
+            assert_eq!(buffer.allocated_bytes(), expected * 3);
+            let first = buffer.get(entries - expected).unwrap().as_ptr();
+            assert_eq!(last, first.wrapping_add((expected - 1) * 3));
+            assert_eq!(buffer.allocated_bytes(), expected * 3);
+            assert!(buffer.get(entries).is_none());
+        }
+    }
+
+    #[test]
+    fn segment_directory_covers_all_slot_ids() {
+        let end = u32::MAX as usize;
+        let buffer = Buffer::new(end, Bytes::ZERO, Align::_64).unwrap();
+        for i in [1 << 31, end - 1] {
+            assert_eq!(seg_index(i), (NUM_SEGS - 1, i - (1 << 31)));
+            assert!((buffer.get(i).unwrap().as_ptr() as usize).is_multiple_of(64));
+        }
+        assert_eq!(buffer.allocated_bytes(), 0);
+        if let Some(entries) = end.checked_add(1) {
+            assert!(Buffer::new(entries, Bytes::ZERO, Align::_1).is_err());
+        }
+    }
+
+    #[test]
     fn test_buffer_overflow_mul() {
         // entries * bytes_per_entry overflows usize.
-        let result = Buffer::new(usize::MAX, Bytes::new(2), Align::_1);
+        let result = Buffer::new(2, Bytes::new(usize::MAX), Align::_1);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_buffer_overflow_layout() {
         // Total size exceeds isize::MAX (Layout rejects this).
-        let result = Buffer::new(isize::MAX as usize, Bytes::new(2), Align::_1);
+        let result = Buffer::new(2, Bytes::new(isize::MAX as usize), Align::_1);
         assert!(result.is_err());
     }
 }

@@ -118,10 +118,10 @@ impl Lifecycle {
 /// Configuration for the concurrent store.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The number of epoch guard slots.
+    /// The number of preallocated epoch guard slots.
     ///
-    /// Increasing this number will increase the number of threads that can work concurrently
-    /// on the index at the cost of longer scan times for epoch advancement.
+    /// Additional slots grow on demand. A larger initial array reduces overflow
+    /// contention at the cost of longer scans for epoch advancement.
     epoch_guard_slots: NonZeroUsize,
 
     /// The capacity of the fast free list.
@@ -138,10 +138,10 @@ impl Config {
         }
     }
 
-    /// Overwrite the number of epoch guard slots.
+    /// Overwrite the number of preallocated epoch guard slots.
     ///
-    /// Increasing this number will increase the number of threads that can work concurrently
-    /// on the index at the cost of longer scan times for epoch advancement.
+    /// Additional slots grow on demand. A larger initial array reduces overflow
+    /// contention at the cost of longer scans for epoch advancement.
     pub fn epoch_guard_slots(&mut self, epoch_guard_slots: NonZeroUsize) -> &mut Self {
         self.epoch_guard_slots = epoch_guard_slots;
         self
@@ -227,6 +227,9 @@ pub(crate) struct Store<T> {
 
     // Graph.
     neighbors: Neighbors,
+
+    // Periodic automatic drain counter so retired slots are recycled before minting new segments.
+    retired_since_drain: std::sync::atomic::AtomicU32,
 }
 
 // TODO: This is a guess and probably needs tuning.
@@ -273,8 +276,8 @@ where
             .try_into()
             .map_err(|_| StoreError::too_many_neighbors(max_degree))?;
 
-        let registry = Registry::with_capacity(epoch_guard_slots);
-        let tags = tag::Authoritative::new(id_limit);
+        let registry = Registry::with_overflow(epoch_guard_slots);
+        let tags = tag::Authoritative::new(id_limit)?;
 
         // SAFETY: `registry.handle()` and `tags` belong to store containing the returned `slots`.
         let slots = unsafe { slots::SlotsConfig::build(slots, registry.handle(), &tags) }
@@ -291,6 +294,7 @@ where
             freelist: Freelist::new(id_limit, freelist_recycle_capacity),
             registry,
             neighbors: Neighbors::new(id_limit, max_degree)?,
+            retired_since_drain: std::sync::atomic::AtomicU32::new(0),
         };
 
         Ok(me)
@@ -311,6 +315,14 @@ where
     /// Return the [`Neighbors`] for this store.
     pub(crate) fn neighbors(&self) -> &Neighbors {
         &self.neighbors
+    }
+
+    pub(crate) fn freelist(&self) -> &Freelist {
+        &self.freelist
+    }
+
+    pub(crate) fn tags_allocated_bytes(&self) -> usize {
+        self.tags.allocated_bytes()
     }
 
     /// Return the [`Neighbors`] for this store.
@@ -360,7 +372,7 @@ where
             );
 
             tag.store(Tag::AVAILABLE, Ordering::Release);
-            self.freelist.push(i);
+            self.freelist.reclaim(i);
         }
         Some(items)
     }
@@ -369,7 +381,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`epoch::Unavailable`] if no guard slot is available or workers are excluded.
+    /// Returns [`epoch::Unavailable`] if workers are excluded.
     pub(crate) fn read_guard(&self) -> Result<epoch::ReadGuard<'_>, epoch::Unavailable> {
         self.registry.read_guard()
     }
@@ -378,7 +390,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`epoch::Unavailable`] if no guard slot is available or writers are excluded.
+    /// Returns [`epoch::Unavailable`] if writers are excluded.
     pub(crate) fn write_guard(&self) -> Result<epoch::WriteGuard<'_>, epoch::Unavailable> {
         self.registry.write_guard()
     }
@@ -415,6 +427,11 @@ where
     /// This method first consults the freelist and falls back to scanning the tags list
     /// if no ID is available from the fast path.
     pub(crate) fn acquire(&self) -> Option<Exclusive<'_, T>> {
+        if self.retired_since_drain.load(Ordering::Relaxed) >= 256
+            && self.retired_since_drain.swap(0, Ordering::Relaxed) >= 256
+        {
+            let _ = self.try_drain();
+        }
         for _ in 0..SCAN_ADVANCE_RETRY_LIMIT {
             match self.freelist.pop() {
                 freelist::Id::Found(id) => {
@@ -480,6 +497,7 @@ where
                 // threads from attempting the same transition.
                 unsafe { slots::Slots::retire(self.slots(), i as u32, Lifecycle::new()) };
                 self.registry.enqueue_retired(guard, i as u32);
+                self.retired_since_drain.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
             Err(_) => Err(RetireError::CouldNotClaimSlot),
@@ -557,7 +575,7 @@ where
     /// Returns `None` if `i` is not within [`Self::id_limit`] or if the slot is not currently
     /// acquirable.
     pub(crate) fn slot(&self, i: u32) -> Option<Exclusive<'_, T>> {
-        let tag = &self.tags.get(i.into_usize())?;
+        let tag = self.tags.get(i.into_usize())?;
 
         // SAFETY: We've guaranteed that `tag` belongs to `slot`.
         unsafe { self.try_acquire(tag, i) }

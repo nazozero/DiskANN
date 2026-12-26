@@ -423,8 +423,61 @@ where
     /// # Panics
     ///
     /// Panics if `guard` is provided and was not obtained from `self.store`.
-    fn reader<'a>(&'a self, guard: epoch::ReadGuard<'a>) -> packed::Reader<'a> {
+    pub(crate) fn reader<'a>(&'a self, guard: epoch::ReadGuard<'a>) -> packed::Reader<'a> {
         self.store.slots().reader(guard)
+    }
+
+    pub(crate) fn read_vector(&self, i: u32, guard: epoch::ReadGuard<'_>, out: &mut Vec<T>) -> bool
+    where
+        T: bytemuck::Pod,
+    {
+        let reader = self.reader(guard);
+        let Some(data) = reader.read(i) else {
+            return false;
+        };
+        let dim = data.len() / std::mem::size_of::<T>();
+        out.resize(dim, T::zeroed());
+        bytemuck::must_cast_slice_mut::<T, u8>(out.as_mut_slice()).copy_from_slice(data);
+        true
+    }
+
+    pub(crate) fn read_neighbors(&self, i: u32, out: &mut Vec<u32>) -> bool {
+        self.store.neighbors().read_raw(i, out)
+    }
+
+    pub(crate) fn start_point_range(&self) -> (u32, u32) {
+        (self.start_point_ids.start(), self.start_point_ids.end())
+    }
+
+    pub(crate) fn restore_node(&self, i: u32, vec: &[T], neighbors: &[u32]) -> Result<(), String>
+    where
+        T: bytemuck::Pod,
+    {
+        let is_start = i >= self.start_point_ids.start() && i < self.start_point_ids.end();
+        if !is_start {
+            let mut slot = self
+                .store
+                .slot(i)
+                .ok_or_else(|| format!("slot {i} unavailable for restore"))?;
+            let bytes = bytemuck::must_cast_slice::<T, u8>(vec);
+            slot.data().as_mut_slice().copy_from_slice(bytes);
+            slot.publish();
+        }
+        self.store
+            .neighbors()
+            .set(i, neighbors)
+            .map_err(|e| format!("restore neighbors {i}: {e:?}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_restore(&self, max_internal_plus_one: u32) {
+        self.store.freelist().advance_next_to(max_internal_plus_one);
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.store.slots().allocated_bytes()
+            + self.store.neighbors().allocated_bytes()
+            + self.store.tags_allocated_bytes()
     }
 }
 
@@ -484,6 +537,18 @@ where
     T: FullPrecision,
 {
     type Guard = Guard<'a>;
+
+    fn scan_end(&self) -> Option<u32> {
+        let end = self.store.freelist().high_water();
+        // Early FP32 inserts can scan the contiguous prefix more cheaply than
+        // following edges. Bound both candidate storage and bytes read, even
+        // when a large index has shrunk or IDs have been recycled.
+        (self.metric == Metric::CosineNormalized
+            && self.start_point_ids.end() <= end
+            && end <= 2049
+            && self.bytes().value() <= (1024 * 1024) / (end as usize).max(1))
+        .then_some(end)
+    }
 
     fn set(&'a self, v: &'a [T]) -> ANNResult<Guard<'a>> {
         self.check_dim(v.len())?;
@@ -669,7 +734,11 @@ impl<'a, T, U> IntoExpandBeam<'a, T, U> {
     ) -> ANNResult<Self> {
         full.check_dim(query.len())?;
         let reader = full.reader(guard);
+        // Resolve lazy segment addresses ahead of the beam only once the
+        // graph is large enough to amortize the extra directory lookups.
         let lookahead = full.lookahead;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+        let lookahead = lookahead.filter(|_| full.store.freelist().high_water() >= 128 * 1024);
         Ok(Self {
             query,
             reader,
@@ -761,7 +830,13 @@ impl FullPrecisionImpl for f32 {
             }
             Metric::InnerProduct => expand_beam!(into, InnerProduct),
             Metric::Cosine => expand_beam!(into, Cosine),
-            Metric::CosineNormalized => expand_beam!(into, CosineNormalized),
+            // Generic release builds need runtime dispatch just like i8.
+            Metric::CosineNormalized => into
+                .into_expand_beam(
+                    VDistance::<Self, Self>::new(full.metric(), Some(full.dim())),
+                    prefetch::Loop::new(),
+                )
+                .boxed(),
         };
 
         Ok(crate::index::accessors::Search::new(
@@ -784,7 +859,11 @@ impl FullPrecisionImpl for f32 {
             Metric::L2 => prune!(Self, reader, SquaredL2),
             Metric::InnerProduct => prune!(Self, reader, InnerProduct),
             Metric::Cosine => prune!(Self, reader, Cosine),
-            Metric::CosineNormalized => prune!(Self, reader, CosineNormalized),
+            Metric::CosineNormalized => repr::internal::packed::Prune::new(
+                reader,
+                VDistance::<Self, Self>::new(full.metric(), Some(full.dim())),
+            )
+            .boxed(),
         };
 
         crate::index::accessors::Prune::new(prune, full.store.neighbors(), counters)
@@ -939,6 +1018,118 @@ impl FullPrecision for f16 {}
 impl FullPrecision for u8 {}
 impl FullPrecision for i8 {}
 
+/// A packed 1-bit binary vector byte (`8` dimensions per byte, `dim.div_ceil(64) * 8` bytes).
+/// Uses the exact same `Full<BitByte>` `Packed` segmented store with zero FP32 shadow copy
+/// and exact `u64` XOR + POPCNT Hamming distance.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BitByte(pub u8);
+
+// Select POPCNT support once per accessor, as for the integer distances.
+#[derive(Debug)]
+struct Bits;
+impl diskann_wide::lifetime::AddLifetime for Bits {
+    type Of<'a> = UnalignedSlice<'a, BitByte>;
+}
+
+#[derive(Debug)]
+struct BitHamming(diskann_wide::arch::Dispatched2<f32, Bits, Bits>);
+impl<A: diskann_wide::Architecture> diskann_wide::arch::Target<A, BitHamming> for Bits {
+    fn run(self, arch: A) -> BitHamming {
+        BitHamming(arch.dispatch2::<Self, f32, Bits, Bits>())
+    }
+}
+
+impl Distance<BitByte, BitByte> for BitHamming {
+    #[inline(always)]
+    fn eval(&self, x: UnalignedSlice<'_, BitByte>, y: UnalignedSlice<'_, BitByte>) -> f32 {
+        self.0.call(x, y)
+    }
+}
+
+// Generic x86-64 binaries otherwise emulate each popcount with shifts and masks.
+impl<A: diskann_wide::Architecture>
+    FTarget2<A, f32, UnalignedSlice<'_, BitByte>, UnalignedSlice<'_, BitByte>> for Bits
+{
+    #[inline(always)]
+    fn run(_: A, x: UnalignedSlice<'_, BitByte>, y: UnalignedSlice<'_, BitByte>) -> f32 {
+        let n = x.len().min(y.len());
+        let mut i = 0usize;
+        let mut hamming = 0u32;
+        // SAFETY: `BitByte` is `#[repr(transparent)]` over `u8` (`Pod`), and `i + 8 <= n`
+        // guarantees both `read_unaligned` calls are within `[0..n)`.
+        unsafe {
+            let xp = x.as_ptr().cast::<u8>();
+            let yp = y.as_ptr().cast::<u8>();
+            while i + 8 <= n {
+                let a = xp.add(i).cast::<u64>().read_unaligned();
+                let b = yp.add(i).cast::<u64>().read_unaligned();
+                hamming += (a ^ b).count_ones();
+                i += 8;
+            }
+            if i != 0 && i < n {
+                // The last eight bytes are in bounds. Ignore the overlap with the
+                // preceding word instead of counting each trailing byte separately.
+                let a = xp.add(n - 8).cast::<u64>().read_unaligned();
+                let b = yp.add(n - 8).cast::<u64>().read_unaligned();
+                hamming += ((a ^ b).to_le() >> ((i + 8 - n) * 8)).count_ones();
+                return hamming as f32;
+            }
+            while i < n {
+                hamming += (*xp.add(i) ^ *yp.add(i)).count_ones();
+                i += 1;
+            }
+        }
+        hamming as f32
+    }
+}
+
+impl repr::internal::RawDistance for BitHamming {
+    type Error = diskann::error::Infallible;
+    #[inline(always)]
+    fn eval(&self, x: &[u8], y: &[u8]) -> Result<f32, Self::Error> {
+        Ok(<Self as Distance<BitByte, BitByte>>::eval(
+            self,
+            unaligned_from_bytes(x),
+            unaligned_from_bytes(y),
+        ))
+    }
+}
+
+impl FullPrecisionImpl for BitByte {
+    fn make_search_accessor<'a>(
+        full: &'a Full<Self>,
+        query: &'a [Self],
+        guard: epoch::ReadGuard<'a>,
+        counters: LocalCounters<'a>,
+    ) -> ANNResult<crate::index::accessors::Search<'a>> {
+        let into = IntoExpandBeam::new(full, Calf::Borrowed(query), guard)?;
+        let expand_beam: Box<dyn repr::ExpandBeam> = into
+            .into_expand_beam(diskann_wide::arch::dispatch(Bits), prefetch::Loop::new())
+            .boxed();
+        Ok(crate::index::accessors::Search::new(
+            full.store.neighbors(),
+            expand_beam,
+            None,
+            full.start_point_ids,
+            counters,
+        ))
+    }
+
+    fn make_prune_accessor<'a>(
+        full: &'a Full<Self>,
+        guard: &epoch::WriteGuard<'a>,
+        counters: LocalCounters<'a>,
+    ) -> crate::index::accessors::Prune<'a> {
+        let reader = full.reader(guard.read_guard().share());
+        let prune: Box<dyn repr::Prune> =
+            repr::internal::packed::Prune::new(reader, diskann_wide::arch::dispatch(Bits)).boxed();
+        crate::index::accessors::Prune::new(prune, full.store.neighbors(), counters)
+    }
+}
+
+impl FullPrecision for BitByte {}
+
 ///////////
 // Tests //
 ///////////
@@ -960,6 +1151,21 @@ mod tests {
         num::{LogicalId, SlotId},
         repr::test::Reference,
     };
+
+    #[test]
+    fn bit_hamming_counts_each_byte_once_at_every_word_boundary() {
+        let distance = diskann_wide::arch::dispatch(Bits);
+        let bytes: Vec<_> = (0..=255u8).map(|x| x.wrapping_mul(37)).collect();
+        for len in 1..=128 {
+            let x = &bytes[1..1 + len];
+            let y = &bytes[45..45 + len];
+            let expected: u32 = x.iter().zip(y).map(|(a, b)| (a ^ b).count_ones()).sum();
+            assert_eq!(
+                repr::internal::RawDistance::eval(&distance, x, y).unwrap(),
+                expected as f32
+            );
+        }
+    }
 
     //--------//
     // Config //

@@ -32,3 +32,8 @@ mod test;
 #[cfg(feature = "integration-test")]
 #[doc(hidden)]
 pub mod integration;
+
+pub use diskann;
+pub use diskann_utils;
+pub use diskann_vector::distance::Metric;
+pub use repr::full::BitByte;

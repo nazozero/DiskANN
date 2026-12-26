@@ -56,54 +56,45 @@ impl slots::SlotsConfig for Config {
 /// is readable. Otherwise, it is zero.
 #[derive(Debug)]
 struct Readable {
-    slots: Box<[AtomicU64]>,
+    slots: Buffer,
 }
 
 impl Readable {
-    /// Construct a new [`Readable`] for tracking up to `id_limit` slots.
-    ///
-    /// After construction, slot indices in `[0, id_limit)` are guaranteed to be in-bounds for
-    /// the purposes of [`Self::check_bounds`] and the unchecked APIs.
-    fn new(id_limit: IdLimit) -> Self {
-        Self {
-            slots: std::iter::repeat_with(AtomicU64::default)
-                .take(
-                    id_limit
-                        .value()
-                        .into_usize()
-                        .div_ceil(Bytes::CACHELINE.value()),
-                )
-                .collect(),
-        }
+    fn new(id_limit: IdLimit) -> Result<Self, BufferError> {
+        let words = id_limit.as_usize().div_ceil(u64::BITS as usize);
+        Ok(Self {
+            slots: Buffer::new(
+                words,
+                Bytes::size_of::<AtomicU64>(),
+                Align::of::<AtomicU64>(),
+            )?,
+        })
     }
 
-    /// Return the mask needed to extract entry `i` from its bucket.
+    fn allocated_bytes(&self) -> usize {
+        self.slots.allocated_bytes()
+    }
+
     fn mask(i: u32) -> u64 {
         1u64 << (i % 64)
     }
 
-    /// Return the index of the word containing the state for slot `i`.
     fn slot(i: u32) -> usize {
         (i / 64).into_usize()
     }
 
-    /// Return `true` if the slot `i` is tracked by `self`.
     fn check_bounds(&self, i: u32) -> bool {
         Self::slot(i) < self.slots.len()
     }
 
-    /// Return the word containing slot `i`.
-    ///
-    /// # Safety
-    ///
-    /// The index `i` must be less than the [`IdLimit`] used to construct `self`.
+    #[inline]
     unsafe fn word_unchecked(&self, i: u32) -> &AtomicU64 {
         debug_assert!(self.check_bounds(i));
-
-        // SAFETY: Since `i` is less than the ID limit, `i / 64` is less-than
-        // `id_limit.div_ceil(64)`, which is the length of `slots`. So the access to
-        // `self.slots` is in-bounds.
-        unsafe { self.slots.get_unchecked(Self::slot(i)) }
+        // SAFETY: The caller guarantees that i maps to a valid word.
+        let ptr = unsafe { self.slots.get_unchecked(Self::slot(i)).as_ptr() }.cast::<AtomicU64>();
+        // SAFETY: The zeroed, aligned word is stable for the lifetime of self.
+        // All accesses to this storage use AtomicU64.
+        unsafe { &*ptr }
     }
 
     /// Return the word containing the readability bit for slot `i`.
@@ -194,7 +185,7 @@ impl Readable {
         let i = i.into_usize();
 
         // SAFETY: Inherited from caller.
-        unsafe { prefetch::prefetch_cacheline(self.slots.as_ptr().add(i / 64).cast::<u8>()) }
+        unsafe { prefetch::prefetch_cacheline(self.slots.get_unchecked(i / 64).as_ptr()) }
     }
 
     // Safe Test Helpers //
@@ -288,7 +279,7 @@ impl Packed {
             .ok_or(PackedError::BytesOverflowed)?;
 
         let buffer = Buffer::new(id_limit.value().into_usize(), padded, Align::_128)?;
-        let readable = Readable::new(id_limit);
+        let readable = Readable::new(id_limit)?;
 
         Ok(Self {
             buffer,
@@ -308,6 +299,10 @@ impl Packed {
     /// Return the number of bytes for each entry.
     pub(crate) fn bytes(&self) -> Bytes {
         self.bytes
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.buffer.allocated_bytes() + self.readable.allocated_bytes()
     }
 
     /// Return a [`Reader`] over [`Self`].
@@ -571,7 +566,7 @@ mod tests {
     #[test]
     fn test_readable_bounds() {
         for len in [0, 1, 63, 64, 65, 511, 512, 513, 1024, ENTRIES] {
-            let readable = Readable::new(IdLimit::new(len));
+            let readable = Readable::new(IdLimit::new(len)).unwrap();
             for i in 0..len {
                 assert!(readable.check_bounds(i), "len={len}, i={i}");
                 assert!(!readable.can_read(i), "len={len}, i={i}");
@@ -601,7 +596,7 @@ mod tests {
 
     #[test]
     fn test_readable_bit_isolation() {
-        let readable = Readable::new(IdLimit::new(ENTRIES));
+        let readable = Readable::new(IdLimit::new(ENTRIES)).unwrap();
         let mut expected = vec![false; ENTRIES.into_usize()];
         for (i, bit) in expected.iter_mut().enumerate() {
             let i = u32::try_from(i).unwrap();

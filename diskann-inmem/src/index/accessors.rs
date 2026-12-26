@@ -112,9 +112,19 @@ impl<'a> Search<'a> {
             self.neighbors.get(i, &mut self.ids)?;
             self.counters.get_neighbors(1);
 
-            // Filter out unvisited IDs and ensure that all the IDs we are about
-            self.ids
-                .retain(|i| filter(i) && self.id_limit.is_in_bounds(*i));
+            // Compact in place. The next write never passes the current read,
+            // and rejected slots are overwritten without branching on each hit.
+            let mut ids = self.ids.resize(self.ids.len());
+            let mut kept = 0;
+            for j in 0..ids.len() {
+                let id = ids[j];
+                ids[kept] = id;
+                kept += usize::from(filter(&id) & self.id_limit.is_in_bounds(id));
+            }
+            ids.finish(kept);
+            if kept == 0 {
+                continue;
+            }
 
             // This should always hold, but let's double check.
             assert!(self.buffer.len() >= self.ids.len());
@@ -204,7 +214,6 @@ impl<'a> Search<'a> {
         self.buffer.clear()
     }
 
-    #[cfg(test)]
     pub(crate) fn get_expand_beam(&self) -> &dyn repr::ExpandBeam {
         &*self.expand_beam
     }
@@ -351,6 +360,104 @@ impl glue::FilteredAccessor for Filtered<'_> {
     }
 }
 
+/// Zero-bitmap inline [`glue::FilteredAccessor`] evaluating `predicate` only on visited nodes.
+pub(super) struct FilteredInline<'a, M: crate::index::Id, F> {
+    search: Search<'a>,
+    ids: &'a crate::ids::IdMap<M>,
+    pred: F,
+}
+
+impl<'a, M: crate::index::Id, F> FilteredInline<'a, M, F> {
+    pub(super) fn new(search: Search<'a>, ids: &'a crate::ids::IdMap<M>, pred: F) -> Self {
+        Self { search, ids, pred }
+    }
+
+    pub(super) fn search(&mut self) -> &mut Search<'a> {
+        &mut self.search
+    }
+}
+
+impl<M: crate::index::Id, F> diskann::HasId for FilteredInline<'_, M, F> {
+    type Id = u32;
+}
+
+impl<M: crate::index::Id, F: Fn(&M) -> bool + Send + Sync> glue::FilteredAccessor
+    for FilteredInline<'_, M, F>
+{
+    fn num_starting_points(
+        &mut self,
+    ) -> impl std::future::Future<Output = ANNResult<usize>> + Send {
+        std::future::ready(Ok(self.search.start_points.len()))
+    }
+
+    fn start_point_distances<Cb>(
+        &mut self,
+        mut f: Cb,
+    ) -> impl std::future::Future<Output = ANNResult<()>> + Send
+    where
+        Cb: FnMut(glue::Decision<Self::Id>, f32) + Send,
+    {
+        let Self { search, ids, pred } = self;
+        let work = move || {
+            search.distances_to(search.start_points, |id, distance| {
+                let ok = ids.to_external(id).is_some_and(|ext| pred(&ext));
+                f(glue::Decision::new(ok, id), distance)
+            })
+        };
+        ready(work)
+    }
+
+    fn expand_beam_filtered<Itr, P, Cb>(
+        &mut self,
+        ids_itr: Itr,
+        mut vpred: P,
+        mut on_neighbors: Cb,
+    ) -> impl std::future::Future<Output = ANNResult<()>> + Send
+    where
+        Itr: Iterator<Item = Self::Id> + Send,
+        P: HybridPredicate<Self::Id> + Send + Sync,
+        Cb: FnMut(glue::Decision<Self::Id>, f32) + Send,
+    {
+        let Self { search, ids, pred } = self;
+        let work = move || {
+            search.expand_beam(
+                ids_itr,
+                |i| vpred.eval_mut(i),
+                |id, distance| {
+                    let ok = ids.to_external(id).is_some_and(|ext| pred(&ext));
+                    on_neighbors(glue::Decision::new(ok, id), distance)
+                },
+            )
+        };
+        ready(work)
+    }
+
+    fn expand_beam_accept_only<Itr, P, Cb>(
+        &mut self,
+        ids_itr: Itr,
+        mut vpred: P,
+        mut on_neighbors: Cb,
+    ) -> impl std::future::Future<Output = ANNResult<()>> + Send
+    where
+        Itr: Iterator<Item = Self::Id> + Send,
+        P: glue::Predicate<Self::Id> + glue::PredicateMut<glue::Accept<Self::Id>> + Send + Sync,
+        Cb: FnMut(glue::Accept<Self::Id>, f32) + Send,
+    {
+        let Self { search, ids, pred } = self;
+        let work = move || {
+            search.expand_beam(
+                ids_itr,
+                |i| {
+                    ids.to_external(*i).is_some_and(|ext| pred(&ext))
+                        && vpred.eval_mut(&glue::Accept::new(*i))
+                },
+                |id, distance| on_neighbors(glue::Accept::new(id), distance),
+            )
+        };
+        ready(work)
+    }
+}
+
 ////////////
 // Insert //
 ////////////
@@ -476,6 +583,19 @@ impl glue::NeighborAccessor for Prune<'_> {
 }
 
 impl glue::NeighborAccessorMut for Prune<'_> {
+    fn try_append_neighbor(&mut self, id: u32, neighbor: u32, limit: usize) -> ANNResult<bool> {
+        let lock = self.neighbors.lock(id)?;
+        if lock.len() >= limit.min(lock.capacity()) {
+            return Ok(false);
+        }
+        // The fused path reads the list in place to check for an existing
+        // reciprocal edge. If full, the caller counts its own read instead.
+        self.counters.get_neighbors(1);
+        lock.append(&[neighbor])?;
+        self.counters.append_vector(1);
+        Ok(true)
+    }
+
     fn set_neighbors(
         &mut self,
         id: u32,

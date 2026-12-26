@@ -181,6 +181,7 @@ impl AtomicTag {
     pub(crate) const SIZE: crate::num::Bytes = crate::num::Bytes::size_of::<Self>();
 
     /// Construct a new [`AtomicTag`] initialized to `tag`.
+    #[cfg(test)]
     pub(crate) const fn new(tag: Tag) -> Self {
         Self(AtomicU8::new(tag.value()))
     }
@@ -242,22 +243,39 @@ impl AtomicTag {
 //-------------//
 
 /// An authoritative tag-store for the state of slots between 0 and some [`IdLimit`].
-///
-/// Access to the individual tags can be done by this struct's [`std::ops::Deref`]
-/// implementation, which gives access to the slice of tags directly.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Authoritative {
-    tags: Arc<[AtomicTag]>,
+    tags: Arc<crate::buffer::Buffer>,
 }
 
 impl Authoritative {
-    /// Construct a new [`AtomicTag`] authoritative tag source.
-    pub(crate) fn new(id_limit: IdLimit) -> Self {
-        Self {
-            tags: std::iter::repeat_n(Tag::AVAILABLE, id_limit.as_usize())
-                .map(AtomicTag::new)
-                .collect(),
-        }
+    /// Construct a lazy-segmented [`AtomicTag`] authoritative tag source (zero == `Tag::AVAILABLE`).
+    pub(crate) fn new(id_limit: IdLimit) -> Result<Self, crate::buffer::BufferError> {
+        let buf = crate::buffer::Buffer::new(
+            id_limit.as_usize(),
+            crate::num::Bytes::size_of::<AtomicTag>(),
+            crate::num::Align::of::<AtomicTag>(),
+        )?;
+        Ok(Self {
+            tags: Arc::new(buf),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.tags.len()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> Option<&AtomicTag> {
+        let raw = self.tags.get(i)?;
+        // SAFETY: Each stable, aligned slot is initialized to AVAILABLE (0)
+        // and accessed exclusively through AtomicTag for the buffer lifetime.
+        Some(unsafe { &*raw.as_ptr().cast::<AtomicTag>() })
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.tags.allocated_bytes()
     }
 
     /// Return the [`IdLimit`] for the tag store.
@@ -268,14 +286,7 @@ impl Authoritative {
     /// Return a [`ReadOnly`], which can check the state of the tags but cannot modify it.
     #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
     pub(crate) fn read_only(&self) -> ReadOnly {
-        ReadOnly::new(self.tags.clone())
-    }
-}
-
-impl std::ops::Deref for Authoritative {
-    type Target = [AtomicTag];
-    fn deref(&self) -> &[AtomicTag] {
-        &self.tags
+        ReadOnly { tags: self.clone() }
     }
 }
 
@@ -283,18 +294,14 @@ impl std::ops::Deref for Authoritative {
 #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
 #[derive(Debug, Clone)]
 pub(crate) struct ReadOnly {
-    tags: Arc<[AtomicTag]>,
+    tags: Authoritative,
 }
 
 #[cfg(any(test, feature = "quantization", feature = "integration-test"))]
 impl ReadOnly {
-    fn new(tags: Arc<[AtomicTag]>) -> Self {
-        Self { tags }
-    }
-
     /// Return the [`IdLimit`] for the tag store.
     pub(crate) fn id_limit(&self) -> IdLimit {
-        IdLimit::new(self.tags.len() as u32)
+        self.tags.id_limit()
     }
 
     /// Return whether or not tag `i` is readable according to [`Tag::can_read`].
@@ -308,8 +315,7 @@ impl ReadOnly {
     pub(crate) fn can_read(&self, i: usize) -> bool {
         self.tags
             .get(i)
-            .map(|tag| tag.load(Ordering::Acquire).can_read())
-            .unwrap_or(false)
+            .is_some_and(|tag| tag.load(Ordering::Acquire).can_read())
     }
 }
 
@@ -416,26 +422,33 @@ mod tests {
 
     #[test]
     fn test_authoritative() {
-        let authoritative = Authoritative::new(IdLimit::new(10));
+        let authoritative = Authoritative::new(IdLimit::new(10)).unwrap();
         assert_eq!(authoritative.len(), 10);
         assert_eq!(authoritative.id_limit(), IdLimit::new(10));
 
         let read_only = authoritative.read_only();
         assert_eq!(read_only.id_limit(), IdLimit::new(10));
 
-        for (i, tag) in authoritative.iter().enumerate() {
+        for i in 0..authoritative.len() {
+            let tag = authoritative.get(i).unwrap();
             assert_eq!(tag.load(Ordering::Relaxed), Tag::AVAILABLE);
             assert!(!read_only.can_read(i));
         }
 
         // If we change the state of a tag in the `authoritative`, then the `read_only`
         // should be updated to reflect that state.
-        authoritative[5].store(Tag::PUBLISHED, Ordering::Relaxed);
+        authoritative
+            .get(5)
+            .unwrap()
+            .store(Tag::PUBLISHED, Ordering::Relaxed);
         assert!(!read_only.can_read(4));
         assert!(read_only.can_read(5));
         assert!(!read_only.can_read(6));
 
-        authoritative[5].store(Tag::RETIRING, Ordering::Relaxed);
+        authoritative
+            .get(5)
+            .unwrap()
+            .store(Tag::RETIRING, Ordering::Relaxed);
         assert!(!read_only.can_read(4));
         assert!(!read_only.can_read(5));
         assert!(!read_only.can_read(6));

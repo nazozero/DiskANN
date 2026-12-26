@@ -5,9 +5,7 @@
 
 //! A Concurrent Graph Structure
 //!
-//! The [`Neighbors`] data structure is a concurrent graph managed out of a single allocation.
-//! The use of a single allocation puts a hard upper-bound on the length each adjacency list,
-//! which is enforced by the types in this module.
+//! [`Neighbors`] stores bounded adjacency lists in lazily allocated segments.
 //!
 //! Concurrency is obtained using sharded read/write locks, with [`Neighbors::get`] and
 //! [`Neighbors::set`] acquiring read and write locks respectively.
@@ -47,8 +45,11 @@ type Id = u32;
 /// Callers must not hold more than one [`Lock`] at a time.
 const LOCK_GRANULARITY: usize = 16;
 
+const LOCK_STRIPES: usize = 4096;
+
+#[inline(always)]
 fn lock_index(i: u32) -> usize {
-    i.into_usize() / LOCK_GRANULARITY
+    (i.into_usize() / LOCK_GRANULARITY) & (LOCK_STRIPES - 1)
 }
 
 /// A concurrent graph data structure with a fixed number of adjacency lists and a fixed
@@ -94,7 +95,7 @@ impl Neighbors {
         let neighbors = Buffer::new(id_limit.as_usize(), bytes, ALIGN)?;
 
         let locks = std::iter::repeat_with(|| RwLock::new(()))
-            .take(id_limit.as_usize().div_ceil(LOCK_GRANULARITY))
+            .take(LOCK_STRIPES)
             .collect();
 
         Ok(Self { neighbors, locks })
@@ -119,6 +120,30 @@ impl Neighbors {
     pub(crate) fn entries(&self) -> u32 {
         // Cast is lossless by construction.
         self.neighbors.len() as u32
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.neighbors.allocated_bytes() + self.locks.len() * std::mem::size_of::<RwLock<()>>()
+    }
+
+    pub(crate) fn read_raw(&self, i: u32, out: &mut Vec<u32>) -> bool {
+        let Some(slice) = self.neighbors.get(i.into_usize()) else {
+            return false;
+        };
+        let _guard = self.locks[lock_index(i)].read();
+        let ptr = slice.as_ptr().cast::<Id>();
+        // SAFETY: The read lock protects this aligned, initialized length prefix.
+        let len = unsafe { ptr.read() }
+            .min(self.max_degree_u32())
+            .into_usize();
+        out.clear();
+        if len > 0 {
+            // SAFETY: The bounded list fits in this zero-initialized row after
+            // the prefix. The lock excludes writers until the copy completes.
+            let nbs = unsafe { std::slice::from_raw_parts(ptr.add(1), len) };
+            out.extend_from_slice(nbs);
+        }
+        true
     }
 
     /// Copy the contents of adjacency list `i` into `neighbors`.
@@ -324,9 +349,16 @@ impl Lock<'_> {
     /// Returns an error if the concatenated list would exceed [`Self::capacity`] without
     /// modify the adjacency list.
     ///
-    /// This method does not attempt to deduplicate `neighbors`.
+    /// A single reciprocal edge may already have been published by its peer.
     pub(crate) fn append(self, neighbors: &[u32]) -> Result<(), TooLong> {
         let len = self.len();
+        // Two concurrently seeded nodes can select one another. Recheck
+        // under the write lock, after the optimistic read in add_edge_and_prune.
+        if let [id] = neighbors
+            && self.as_slice().contains(id)
+        {
+            return Ok(());
+        }
         let newlen = len.saturating_add(neighbors.len());
 
         if newlen > self.capacity() {
@@ -375,7 +407,6 @@ impl Lock<'_> {
         unsafe { self.ptr.write(len as u32) };
     }
 
-    #[cfg(test)]
     fn as_slice(&self) -> &[u32] {
         let len = self.len();
 
@@ -550,6 +581,15 @@ mod tests {
         let mut out = AdjacencyList::with_capacity(6);
         n.get(0, &mut out).unwrap();
         assert_eq!(&*out, &[10, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn concurrent_reciprocal_append_is_idempotent() {
+        let n = Neighbors::new(IdLimit::new(4), 4).unwrap();
+        // The peer installed its outgoing edges after our optimistic read.
+        n.set(1, &[3, 0]).unwrap();
+        n.lock(1).unwrap().append(&[3]).unwrap();
+        assert_eq!(n.lock(1).unwrap().as_slice(), &[3, 0]);
     }
 
     #[test]

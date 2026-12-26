@@ -96,6 +96,49 @@ impl InternalSearchStats {
     }
 }
 
+// A cache-sized bitmap covers compact u32 slot IDs. Larger and sparse
+// IDs still use the ordinary visited set, independent of index capacity.
+struct Visit<'a, I> {
+    bits: &'a mut [u64],
+    other: &'a mut hashbrown::HashSet<I>,
+}
+
+impl<I: crate::Id> Visit<'_, I> {
+    #[inline(always)]
+    fn bit(id: &I) -> Option<(usize, u64)> {
+        let i = *(id as &dyn std::any::Any).downcast_ref::<u32>()?;
+        Some(((i >> 6) as usize, 1u64 << (i & 63)))
+    }
+}
+
+impl<I: crate::Id> glue::Predicate<I> for Visit<'_, I> {
+    #[inline(always)]
+    fn eval(&self, id: &I) -> bool {
+        if let Some((i, bit)) = Self::bit(id)
+            && let Some(word) = self.bits.get(i)
+        {
+            return word & bit == 0;
+        }
+        !self.other.contains(id)
+    }
+}
+
+impl<I: crate::Id> glue::PredicateMut<I> for Visit<'_, I> {
+    #[inline(always)]
+    fn eval_mut(&mut self, id: &I) -> bool {
+        if let Some((i, bit)) = Self::bit(id)
+            && let Some(word) = self.bits.get_mut(i)
+        {
+            let unseen = *word & bit == 0;
+            *word |= bit;
+            return unseen;
+        }
+        self.other.insert(*id)
+    }
+}
+
+impl<I: crate::Id> glue::HybridPredicate<I> for Visit<'_, I> {}
+
 pub(crate) async fn search<A, SR, Q>(
     accessor: &mut A,
     beam_width: NonZeroUsize,
@@ -107,12 +150,21 @@ where
     SR: SearchRecord<A::Id> + ?Sized,
     Q: NeighborQueue<A::Id>,
 {
-    // paged search can call search_internal multiple times, we only need to initialize
-    // state if not already initialized.
+    // Paged searches seed the visited set before their first page and
+    // retain it across calls. They must always use that persistent set.
+    let mut prefix = [0u64; 1024];
+    let mut bits = &mut [][..];
     if scratch.visited.is_empty() {
+        bits = &mut prefix[..];
         accessor
             .start_point_distances(|id, distance| {
-                scratch.visited.insert(id);
+                glue::PredicateMut::eval_mut(
+                    &mut Visit {
+                        bits,
+                        other: &mut scratch.visited,
+                    },
+                    &id,
+                );
                 scratch.best.insert(Neighbor::new(id, distance));
                 scratch.cmps += 1;
             })
@@ -136,7 +188,10 @@ where
         accessor
             .expand_beam(
                 scratch.beam_nodes.iter().copied(),
-                glue::NotInMut::new(&mut scratch.visited),
+                Visit {
+                    bits,
+                    other: &mut scratch.visited,
+                },
                 |id, distance| neighbors.push(Neighbor::new(id, distance)),
             )
             .await?;

@@ -276,6 +276,15 @@ where
     }
 
     /// Return the [`Capacity`] of the index.
+    /// Return the current number of live mapped elements.
+    pub fn len(&self) -> usize {
+        self.mapping.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mapping.len() == 0
+    }
+
     pub fn capacity(&self) -> Capacity {
         self.representation.capacity()
     }
@@ -438,6 +447,28 @@ where
     ///
     /// In addition, items inserted into the [`Index`] after the [`Filtered`] is
     /// constructed will not be returned from searches.
+    /// Zero-bitmap inline filtered search (O(ef) predicate evaluation, no O(N) BitVector).
+    pub fn filtered_inline<'x, F>(
+        &'x self,
+        query: R::Query<'x>,
+        predicate: F,
+    ) -> ANNResult<FilteredInline<'x, M, F>>
+    where
+        R: repr::Search,
+        F: Fn(&M) -> bool + Send + Sync,
+    {
+        let search = repr::private::Search::search_accessor(
+            &self.index.representation,
+            query,
+            self.guard.share(),
+            self.index.local_counters(),
+        )?;
+        Ok(FilteredInline {
+            accessor: accessors::FilteredInline::new(search, self.index.mapping(), predicate),
+            translate: Translate(self.index.mapping()),
+        })
+    }
+
     pub fn filtered<'x, F>(
         &'x self,
         query: R::Query<'x>,
@@ -551,6 +582,175 @@ where
     }
 }
 
+impl<T, M> Index<crate::repr::Full<T>, M>
+where
+    T: crate::repr::FullPrecision + bytemuck::Pod,
+    M: Id,
+{
+    /// Exact bytes currently allocated across lazy segments (vectors + neighbors + tags).
+    pub fn allocated_bytes(&self) -> usize {
+        self.representation.allocated_bytes()
+    }
+
+    /// Restore a graph node directly into its exact internal slot (for Graph Snapshot Checkpoint).
+    pub fn restore_graph_node(
+        &self,
+        internal_id: u32,
+        external_id: Option<M>,
+        vec: &[T],
+        neighbors: &[u32],
+    ) -> Result<(), String> {
+        self.representation
+            .restore_node(internal_id, vec, neighbors)?;
+        if let Some(ext) = external_id {
+            self.mapping
+                .insert(ext, internal_id)
+                .map_err(|e| format!("restore id map {internal_id}: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Advance the internal freelist high-water mark past all restored internal IDs.
+    pub fn finish_restore(&self, max_internal_plus_one: u32) {
+        self.representation.finish_restore(max_internal_plus_one);
+    }
+}
+
+impl<T, M> Read<'_, crate::repr::Full<T>, M>
+where
+    T: crate::repr::FullPrecision + bytemuck::Pod,
+    M: Id,
+{
+    /// Resolve only this node's live neighbors under the same read epoch.
+    pub fn neighbor_ids(&self, id: &M) -> Vec<M> {
+        let Some(internal) = self.index.mapping().to_internal(id) else {
+            return Vec::new();
+        };
+        let mut neighbors = Vec::new();
+        if !self
+            .index
+            .representation
+            .read_neighbors(internal, &mut neighbors)
+        {
+            return Vec::new();
+        }
+        neighbors
+            .into_iter()
+            .filter_map(|i| self.index.mapping().to_external(i))
+            .collect()
+    }
+
+    /// Borrow native-endian vector bytes only while the slot is epoch-protected.
+    pub fn with_vector_bytes<B>(&self, id: &M, visit: impl FnOnce(&[u8]) -> B) -> Option<B> {
+        let internal = self.index.mapping().to_internal(id)?;
+        let reader = self.index.representation.reader(self.guard.share());
+        reader.read(internal).map(visit)
+    }
+
+    /// Iterate all live (external_id, vector) pairs directly from the single-copy store.
+    /// Concurrency boundary: weak-consistency point-in-time scan (linearizable per slot,
+    /// epoch-protected against torn reads/UAF; concurrent mutations are reconciled by WAL replay).
+    pub fn for_each_vector<F: FnMut(&M, &[T])>(&self, mut f: F) {
+        let mut buf = Vec::new();
+        self.index.mapping().for_each_live(|ext, internal| {
+            if self
+                .index
+                .representation
+                .read_vector(internal, self.guard.share(), &mut buf)
+            {
+                f(ext, &buf);
+            }
+        });
+    }
+
+    /// Stream start points and all live graph nodes `(internal_id, Option<ext_id>, vector, neighbors)`
+    /// for Graph-Snapshot Checkpoint (Option B).
+    pub fn for_each_graph_node<F: FnMut(u32, Option<&M>, &[T], &[u32])>(&self, mut f: F) {
+        let mut vbuf = Vec::new();
+        let mut nbuf = Vec::new();
+        let (sp_start, sp_end) = self.index.representation.start_point_range();
+        for sp in sp_start..sp_end {
+            if self
+                .index
+                .representation
+                .read_vector(sp, self.guard.share(), &mut vbuf)
+                && self.index.representation.read_neighbors(sp, &mut nbuf)
+            {
+                f(sp, None, &vbuf, &nbuf);
+            }
+        }
+        self.index.mapping().for_each_live(|ext, internal| {
+            if self
+                .index
+                .representation
+                .read_vector(internal, self.guard.share(), &mut vbuf)
+                && self
+                    .index
+                    .representation
+                    .read_neighbors(internal, &mut nbuf)
+            {
+                f(internal, Some(ext), &vbuf, &nbuf);
+            }
+        });
+    }
+
+    /// Exact bytes currently allocated across lazy segments.
+    pub fn allocated_bytes(&self) -> usize {
+        self.index.representation.allocated_bytes()
+    }
+}
+
+impl<M, F> glue::SearchPostProcess<accessors::FilteredInline<'_, M, F>, M> for Translate<'_, M>
+where
+    M: Id,
+    F: Fn(&M) -> bool + Send + Sync,
+{
+    type Error = ANNError;
+
+    fn post_process<I, B>(
+        &self,
+        accessor: &mut accessors::FilteredInline<'_, M, F>,
+        candidates: I,
+        output: &mut B,
+    ) -> impl std::future::Future<Output = ANNResult<usize>> + Send
+    where
+        I: Iterator<Item = Neighbor<u32>> + Send,
+        B: SearchOutputBuffer<M> + Send + ?Sized,
+    {
+        ready(|| accessor.search().post_process_as(*self, candidates, output))
+    }
+}
+
+pub struct FilteredInline<'a, M, F>
+where
+    M: Id,
+{
+    accessor: accessors::FilteredInline<'a, M, F>,
+    translate: Translate<'a, M>,
+}
+
+impl<M, F> FilteredInline<'_, M, F>
+where
+    M: Id,
+    F: Fn(&M) -> bool + Send + Sync,
+{
+    pub fn inline_filtered<O>(
+        &mut self,
+        parameters: diskann::graph::search::filtered::InlineFilterSearch,
+        output: &mut O,
+    ) -> ANNResult<diskann::graph::algorithms::SearchStats>
+    where
+        O: SearchOutputBuffer<M> + Send + ?Sized,
+    {
+        poll_synchronous(diskann::graph::FilteredSearch::filtered_search(
+            parameters,
+            &mut self.accessor,
+            self.translate,
+            output,
+        ))
+    }
+}
+
 /// A scoped view of an [`Index`] with a pre-evaluated query and filter predicate.
 ///
 /// See: [`Read::filtered`].
@@ -629,12 +829,41 @@ where
     guard: epoch::WriteGuard<'a>,
 }
 
+impl<T: repr::FullPrecision, M: Id> Write<'_, repr::Full<T>, M> {
+    /// Link a row published by `set` without transferring its query buffer.
+    /// As for `link`, the caller must prevent deletion until this returns.
+    pub fn link_stored(&self, slot: u32) -> ANNResult<()> {
+        let reader = self
+            .index
+            .representation
+            .reader(self.guard.read_guard().share());
+        let bytes = reader
+            .read(slot)
+            .ok_or_else(|| ANNError::message("missing vector for linking"))?;
+        // Packed rows need not be aligned for T, even though most are.
+        let copy;
+        let query = match bytemuck::try_cast_slice(bytes) {
+            Ok(values) => values,
+            Err(_) => {
+                copy = bytes
+                    .chunks_exact(std::mem::size_of::<T>())
+                    .map(bytemuck::pod_read_unaligned)
+                    .collect::<Vec<T>>();
+                &copy
+            }
+        };
+        self.link(query, slot)
+    }
+}
+
 impl<'a, R, M> Write<'a, R, M>
 where
     M: Id,
 {
     // FIXME: Add a proper roll-back guard.
-    fn set<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<u32>
+    /// Publish the row and its ID before linking it. The caller must prevent
+    /// deletion of this ID until the corresponding link has completed.
+    pub fn set<'q>(&self, vector: R::Vector<'q>, id: M) -> ANNResult<u32>
     where
         R: repr::Insert,
         'a: 'q,
@@ -677,11 +906,49 @@ where
         //
         // For some quantization schemes, it could avoid compressing the vector twice.
         let internal = self.set(vector, id)?;
-        let mut access = self.insert_access(vector)?;
-        let fut =
-            diskann::graph::algorithms::insert::insert(&mut access, &self.index.graph, internal);
+        self.link(vector, internal)
+    }
 
-        poll_synchronous(fut)
+    /// Connect a row previously published by `set`.
+    pub fn link<'q>(&self, vector: R::Vector<'q>, internal: u32) -> ANNResult<()>
+    where
+        R: repr::Insert,
+        'a: 'q,
+    {
+        let mut access = self.insert_access(vector)?;
+        if let Some(end) = repr::private::Insert::scan_end(&self.index.representation) {
+            use diskann::graph::algorithms::insert::Access;
+            use std::borrow::BorrowMut;
+            let mut pool = Vec::with_capacity(end as usize);
+            {
+                let mut search = access.search_accessor();
+                let scan = search.borrow_mut().get_expand_beam();
+                for i in 0..end {
+                    if i != internal
+                        && let Some(d) = scan.evaluate(i)?
+                    {
+                        pool.push(Neighbor::new(i, d));
+                    }
+                }
+            }
+            return poll_synchronous(
+                diskann::graph::algorithms::insert::Workspace::new().run_seeded(
+                    &mut access,
+                    &self.index.graph,
+                    internal,
+                    pool,
+                ),
+            );
+        }
+        // A link finishes synchronously. Reuse the search and prune
+        // buffers on this writer, without sharing them across threads.
+        use diskann::graph::algorithms::insert::Workspace;
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Workspace<u32>> = std::cell::RefCell::default();
+        }
+        SCRATCH.with_borrow_mut(|scratch| {
+            poll_synchronous(scratch.run(&mut access, &self.index.graph, internal))
+        })
     }
 
     /// Delete the `id` from the index and fix-up the graph around it.
